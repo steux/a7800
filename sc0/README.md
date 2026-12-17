@@ -74,15 +74,17 @@ a7800 a7800sc0 -cart maria_plus_showcase.a78
 ```
 
 [`demo_vscroll/`](demo_vscroll) is based on the Maria+ shmup example of cc7800 and reuses its
-graphics. It shows 3 planes scrolling vertically at different speeds (stars, far terrain and
-near terrain) under a sprites plane (the spaceship, moved with the joystick, and 8 skulls).
+graphics. It shows 3 planes scrolling vertically at different speeds: stars with a big earth
+going down, far terrain and near terrain. The 4th plane holds the sprites (the spaceship,
+moved with the joystick, whose fire shoots the 8 skulls) and the 1UP / score HUD.
 Each scrolling plane cuts its bottom zone with a DMA kill object: the object sits in a holey
 DMA hole for the first lines of the zone, so they are drawn, and kills the DMA of the plane
-for the next lines. The fire button toggles the enhanced palette.
+for the next lines.
 
 ![Maria+ vertical scrolling](demo_vscroll/screenshot.png)
 
 ```
+python3 gen_gfx.py vscroll_gfx.c              # optional, regenerates the earth and the HUD
 cc7800 -I<cc7800>/headers maria_plus_vscroll.c -o maria_plus_vscroll.a78
 a7800 a7800sc0 -cart maria_plus_vscroll.a78
 ```
