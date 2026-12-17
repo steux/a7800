@@ -169,6 +169,16 @@ Dan Boris
         -PAL and NTSC entangled palettes separated.  Updated hue descriptions
          to reflect their actual representation.
 
+2026/12/17 SC0 chip support (a7800sc0 / a7800psc0 machines)
+        -SC0 is an Atari 2600/7800 on a chip with a Maria+ graphics chip. It
+         runs as an original 7800 until the PLUS register (0x38) is written:
+                *bit 0 POKEY1: embedded POKEY at 0x440
+                *bit 1 POKEY2: embedded POKEY at 0x450
+                *bit 3 PLUS: Maria+ DMA engine (4 planes, fast DMA, DMA kill),
+                 CPU at 3.58 MHz (RIOT timer too), 4KB extra RAM at
+                 0x2800-0x37ff
+                *bit 5 PPAL: enhanced Maria+ palette
+
 ***************************************************************************/
 
 #include "emu.h"
@@ -177,6 +187,7 @@ Dan Boris
 #include "sound/tiasound.h"
 #include "machine/6532riot.h"
 #include "video/maria.h"
+#include "sound/pokey.h"
 #include "bus/a7800_ctrl/ctrl.h"
 #include "bus/a7800/a78_carts.h"
 #include "screen.h"
@@ -204,7 +215,9 @@ public:
 	m_io_console_buttons(*this, "console_buttons"),
 	m_cart(*this, "cartslot"),
 	m_screen(*this, "screen"),
-	m_bios(*this, "maincpu") { }
+	m_bios(*this, "maincpu"),
+	m_pokey1(*this, "pokey1"),
+	m_pokey2(*this, "pokey2") { }
 
 
 	int m_lines;
@@ -221,6 +234,14 @@ public:
 
 
 	DECLARE_READ8_MEMBER(bios_or_cart_r);
+	DECLARE_WRITE8_MEMBER(sc0_maria_p0_w);
+	DECLARE_WRITE8_MEMBER(sc0_maria_p1_w);
+	DECLARE_WRITE8_MEMBER(sc0_maria_p2_w);
+	DECLARE_WRITE8_MEMBER(sc0_maria_p3_w);
+	DECLARE_READ8_MEMBER(sc0_pokey_r);
+	DECLARE_WRITE8_MEMBER(sc0_pokey_w);
+	DECLARE_PALETTE_INIT(a7800sc0);
+	DECLARE_PALETTE_INIT(a7800psc0);
 	DECLARE_READ8_MEMBER(tia_r);
 	DECLARE_WRITE8_MEMBER(tia_w);
 	DECLARE_DRIVER_INIT(a7800_ntsc);
@@ -259,8 +280,22 @@ protected:
 	required_device<a78_cart_slot_device> m_cart;
 	required_device<screen_device> m_screen;
 	required_region_ptr<uint8_t> m_bios;
+	optional_device<pokey_device> m_pokey1;
+	optional_device<pokey_device> m_pokey2;
 	uint64_t paddle_start;
 	uint8_t  tia_delay;
+
+	// SC0 (Maria+) support
+	int m_cpu_mult;             // 2 when the CPU runs at 3.58 MHz (Maria+ mode), 1 otherwise
+	uint32_t m_cpu_clock;       // original CPU clock
+	uint32_t m_riot_clock;      // original RIOT clock
+	bool m_cart_04xx;           // cart has registers in the 0x0400 page
+	std::unique_ptr<uint8_t[]> m_plus_ram;
+
+	attotime maria_cycles_time(int cycles) { return m_maincpu->cycles_to_attotime(cycles * m_cpu_mult); }
+	void install_cart_30xx();
+	void sc0_plus_changed(uint8_t data);
+	void sc0_postload();
 };
 
 
@@ -348,7 +383,7 @@ READ8_MEMBER(a7800_state::tia_r)
 				/* Scale the elapsed cycles to approximately fit the digital paddle-scale. This
 				   is always a bit different from game to game, so we'll invariably wind up with
 				   some wasted digital paddle-range and an in-game non-centered center point. */
-				elapsed = (machine().device<cpu_device>("maincpu")->total_cycles() - paddle_start)/97;
+				elapsed = (machine().device<cpu_device>("maincpu")->total_cycles() - paddle_start)/(97 * m_cpu_mult);
 				if ( elapsed > m_joy1->pot_x_r() )
 					return 0x80;
 				else
@@ -363,7 +398,7 @@ READ8_MEMBER(a7800_state::tia_r)
 				/* Scale the elapsed cycles to approximately fit the digital paddle-scale. This
 				   is always a bit different from game to game, so we'll invariably wind up with
 				   some wasted digital paddle-range and an in-game non-centered center point. */
-				elapsed = (machine().device<cpu_device>("maincpu")->total_cycles() - paddle_start)/97;
+				elapsed = (machine().device<cpu_device>("maincpu")->total_cycles() - paddle_start)/(97 * m_cpu_mult);
 				if ( elapsed > m_joy1->pot_y_r() )
 					return 0x80;
 				else
@@ -378,7 +413,7 @@ READ8_MEMBER(a7800_state::tia_r)
 				/* Scale the elapsed cycles to approximately fit the digital paddle-scale. This
 				   is always a bit different from game to game, so we'll invariably wind up with
 				   some wasted digital paddle-range and an in-game non-centered center point. */
-				elapsed = (machine().device<cpu_device>("maincpu")->total_cycles() - paddle_start)/97;
+				elapsed = (machine().device<cpu_device>("maincpu")->total_cycles() - paddle_start)/(97 * m_cpu_mult);
 				if ( elapsed > (m_joy2->pot_x_r()^0xff) )
 					return 0x80;
 				else
@@ -393,7 +428,7 @@ READ8_MEMBER(a7800_state::tia_r)
 				/* Scale the elapsed cycles to approximately fit the digital paddle-scale. This
 				   is always a bit different from game to game, so we'll invariably wind up with
 				   some wasted digital paddle-range and an in-game non-centered center point. */
-				elapsed = (machine().device<cpu_device>("maincpu")->total_cycles() - paddle_start)/97;
+				elapsed = (machine().device<cpu_device>("maincpu")->total_cycles() - paddle_start)/(97 * m_cpu_mult);
 				if ( elapsed > m_joy2->pot_y_r() )
 					return 0x80;
 				else
@@ -531,12 +566,12 @@ WRITE8_MEMBER(a7800_state::tia_w)
 TIMER_DEVICE_CALLBACK_MEMBER(a7800_state::interrupt)
 {
 	// DMA Begins 7 cycles after hblank. (9 cycles and MIA seems to work. seems to be a relative-to-interrupt thing.)
-	machine().scheduler().timer_set(m_maincpu->cycles_to_attotime(7), timer_expired_delegate(FUNC(a7800_state::maria_startdma),this));
+	machine().scheduler().timer_set(maria_cycles_time(7), timer_expired_delegate(FUNC(a7800_state::maria_startdma),this));
 
 	m_maria->interrupt(m_lines);
 
 	// Visible pixels begin after 33.5 cycles...
-	machine().scheduler().timer_set(m_maincpu->cycles_to_attotime(67)/2, timer_expired_delegate(FUNC(a7800_state::maria_startvisible),this));
+	machine().scheduler().timer_set(maria_cycles_time(67)/2, timer_expired_delegate(FUNC(a7800_state::maria_startvisible),this));
 	m_pixelx=0;
 }
 
@@ -545,7 +580,7 @@ TIMER_CALLBACK_MEMBER(a7800_state::maria_startvisible)
 	m_maria->display_visible(m_pixelx);
 	m_pixelx++;
 	if(m_pixelx<160)
-		machine().scheduler().timer_set(m_maincpu->cycles_to_attotime(1)/2, timer_expired_delegate(FUNC(a7800_state::maria_startvisible),this));
+		machine().scheduler().timer_set(maria_cycles_time(1)/2, timer_expired_delegate(FUNC(a7800_state::maria_startvisible),this));
 }
 
 TIMER_CALLBACK_MEMBER(a7800_state::maria_startdma)
@@ -564,6 +599,65 @@ READ8_MEMBER(a7800_state::bios_or_cart_r)
 		return m_bios[offset];
 	else
 		return m_cart->read_40xx(space, offset + 0x8000);
+}
+
+// SC0: Maria register sets (one per Maria+ plane)
+WRITE8_MEMBER(a7800_state::sc0_maria_p0_w) { m_maria->plane_write(0, offset, data); }
+WRITE8_MEMBER(a7800_state::sc0_maria_p1_w) { m_maria->plane_write(1, offset, data); }
+WRITE8_MEMBER(a7800_state::sc0_maria_p2_w) { m_maria->plane_write(2, offset, data); }
+WRITE8_MEMBER(a7800_state::sc0_maria_p3_w) { m_maria->plane_write(3, offset, data); }
+
+// SC0: embedded POKEYs at 0x440 and 0x450. They take precedence over the cart.
+READ8_MEMBER(a7800_state::sc0_pokey_r)
+{
+	uint8_t plus = m_maria->plus_reg();
+	if ((offset < 0x10) && (plus & atari_maria_device::PLUS_POKEY1))
+		return m_pokey1->read(offset & 0x0f);
+	if ((offset >= 0x10) && (plus & atari_maria_device::PLUS_POKEY2))
+		return m_pokey2->read(offset & 0x0f);
+	if (m_cart_04xx)
+		return m_cart->read_04xx(space, offset + 0x40);
+	return space.unmap();
+}
+
+WRITE8_MEMBER(a7800_state::sc0_pokey_w)
+{
+	uint8_t plus = m_maria->plus_reg();
+	if ((offset < 0x10) && (plus & atari_maria_device::PLUS_POKEY1))
+		m_pokey1->write(offset & 0x0f, data);
+	else if ((offset >= 0x10) && (plus & atari_maria_device::PLUS_POKEY2))
+		m_pokey2->write(offset & 0x0f, data);
+	else if (m_cart_04xx)
+		m_cart->write_04xx(space, offset + 0x40, data);
+}
+
+// SC0: called on each PLUS register write
+void a7800_state::sc0_plus_changed(uint8_t data)
+{
+	int mult = (data & atari_maria_device::PLUS_PLUS) ? 2 : 1;
+	if (mult == m_cpu_mult)
+		return;
+	m_cpu_mult = mult;
+
+	// CPU and RIOT (including its timer) run at 3.58 MHz in Maria+ mode
+	m_maincpu->set_unscaled_clock(m_cpu_clock * mult);
+	m_riot->set_unscaled_clock(m_riot_clock * mult);
+
+	// 4KB of additional RAM at 0x2800-0x37ff in Maria+ mode
+	address_space &space = m_maincpu->space(AS_PROGRAM);
+	if (mult == 2)
+		space.install_ram(0x2800, 0x37ff, m_plus_ram.get());
+	else
+	{
+		space.unmap_readwrite(0x2800, 0x37ff);
+		install_cart_30xx();
+	}
+}
+
+void a7800_state::sc0_postload()
+{
+	m_cpu_mult = 0; // force a refresh
+	sc0_plus_changed(m_maria->plus_reg());
 }
 
 /***************************************************************************
@@ -585,6 +679,25 @@ static ADDRESS_MAP_START( a7800_mem, AS_PROGRAM, 8, a7800_state )
 								// Hardware tests show that only the page at 0x2700 appears at
 								// 0x2800, and only on some hardware (MARIA? motherboard?) revisions,
 								// and even then with inconsistent and unreliable results.
+	AM_RANGE(0x4000, 0xffff) AM_DEVWRITE("cartslot", a78_cart_slot_device, write_40xx)
+	AM_RANGE(0x4000, 0xbfff) AM_DEVREAD("cartslot", a78_cart_slot_device, read_40xx)
+	AM_RANGE(0xc000, 0xffff) AM_READ(bios_or_cart_r)    // here also the BIOS can be accessed
+ADDRESS_MAP_END
+
+// SC0: same as above, except that each Maria register set (0x20, 0x120, 0x220, 0x320)
+// is decoded separately, since each one drives a Maria+ plane.
+static ADDRESS_MAP_START( a7800sc0_mem, AS_PROGRAM, 8, a7800_state )
+	AM_RANGE(0x0000, 0x001f) AM_MIRROR(0x300) AM_READWRITE(tia_r, tia_w)
+	AM_RANGE(0x0020, 0x003f) AM_DEVREAD("maria", atari_maria_device, read) AM_WRITE(sc0_maria_p0_w)
+	AM_RANGE(0x0120, 0x013f) AM_DEVREAD("maria", atari_maria_device, read) AM_WRITE(sc0_maria_p1_w)
+	AM_RANGE(0x0220, 0x023f) AM_DEVREAD("maria", atari_maria_device, read) AM_WRITE(sc0_maria_p2_w)
+	AM_RANGE(0x0320, 0x033f) AM_DEVREAD("maria", atari_maria_device, read) AM_WRITE(sc0_maria_p3_w)
+	AM_RANGE(0x0040, 0x00ff) AM_RAMBANK("zpmirror") // mirror of 0x2040-0x20ff, for zero page
+	AM_RANGE(0x0140, 0x01ff) AM_RAMBANK("spmirror") // mirror of 0x2140-0x21ff, for stack page
+	AM_RANGE(0x0280, 0x029f) AM_MIRROR(0x160) AM_DEVREADWRITE("riot", riot6532_device, read, write)
+	AM_RANGE(0x0480, 0x04ff) AM_MIRROR(0x100) AM_RAM AM_SHARE("riot_ram")
+	AM_RANGE(0x1800, 0x1fff) AM_RAM AM_SHARE("6116_1")
+	AM_RANGE(0x2000, 0x27ff) AM_RAM AM_SHARE("6116_2")
 	AM_RANGE(0x4000, 0xffff) AM_DEVWRITE("cartslot", a78_cart_slot_device, write_40xx)
 	AM_RANGE(0x4000, 0xbfff) AM_DEVREAD("cartslot", a78_cart_slot_device, read_40xx)
 	AM_RANGE(0xc000, 0xffff) AM_READ(bios_or_cart_r)    // here also the BIOS can be accessed
@@ -1453,6 +1566,110 @@ PALETTE_INIT_MEMBER(a7800_state,a7800pa2)
 
 
 /***************************************************************************
+SC0 "Maria+" enhanced palette, selected by bit 5 (PPAL) of the PLUS register.
+Values sampled from Figure 3 of the SC0 datasheet (rev A1). As on the
+original palette, the upper 4 bits select the hue, the lower 4 bits the
+luminance.
+***************************************************************************/
+
+static const rgb_t a7800plus_palette[256] =
+{
+	// hue 0
+	rgb_t(0x00,0x00,0x00), rgb_t(0x1e,0x1e,0x1e), rgb_t(0x3c,0x3c,0x3c), rgb_t(0x52,0x52,0x52),
+	rgb_t(0x66,0x66,0x66), rgb_t(0x78,0x78,0x78), rgb_t(0x89,0x89,0x89), rgb_t(0x99,0x99,0x99),
+	rgb_t(0xa7,0xa7,0xa7), rgb_t(0xb5,0xb5,0xb5), rgb_t(0xc0,0xc0,0xc0), rgb_t(0xcb,0xcb,0xcb),
+	rgb_t(0xd4,0xd4,0xd4), rgb_t(0xdd,0xdd,0xdd), rgb_t(0xe5,0xe5,0xe5), rgb_t(0xec,0xec,0xec),
+	// hue 1
+	rgb_t(0x44,0x43,0x00), rgb_t(0x53,0x52,0x06), rgb_t(0x62,0x61,0x0f), rgb_t(0x71,0x70,0x17),
+	rgb_t(0x80,0x80,0x21), rgb_t(0x8e,0x8d,0x29), rgb_t(0x9b,0x9a,0x31), rgb_t(0xa7,0xa6,0x37),
+	rgb_t(0xb2,0xb2,0x3d), rgb_t(0xbd,0xbd,0x43), rgb_t(0xc7,0xc8,0x4a), rgb_t(0xd2,0xd3,0x52),
+	rgb_t(0xdd,0xde,0x57), rgb_t(0xe8,0xe9,0x5d), rgb_t(0xf2,0xf3,0x62), rgb_t(0xfc,0xfc,0x68),
+	// hue 2
+	rgb_t(0x70,0x28,0x00), rgb_t(0x79,0x35,0x09), rgb_t(0x83,0x42,0x12), rgb_t(0x8c,0x4d,0x1b),
+	rgb_t(0x95,0x59,0x25), rgb_t(0x9f,0x65,0x2e), rgb_t(0xa8,0x72,0x38), rgb_t(0xb0,0x7d,0x40),
+	rgb_t(0xb8,0x87,0x48), rgb_t(0xbf,0x90,0x4f), rgb_t(0xc7,0x99,0x57), rgb_t(0xce,0xa2,0x5d),
+	rgb_t(0xd5,0xac,0x63), rgb_t(0xdc,0xb6,0x68), rgb_t(0xe2,0xc0,0x71), rgb_t(0xe8,0xcb,0x7b),
+	// hue 3
+	rgb_t(0x85,0x18,0x01), rgb_t(0x8e,0x25,0x0b), rgb_t(0x97,0x33,0x16), rgb_t(0xa0,0x3f,0x21),
+	rgb_t(0xaa,0x4c,0x2c), rgb_t(0xb4,0x58,0x37), rgb_t(0xbd,0x63,0x43), rgb_t(0xc5,0x6e,0x4d),
+	rgb_t(0xcc,0x79,0x57), rgb_t(0xd3,0x84,0x61), rgb_t(0xdb,0x8d,0x69), rgb_t(0xe2,0x97,0x72),
+	rgb_t(0xe7,0xa0,0x7a), rgb_t(0xed,0xa9,0x82), rgb_t(0xf5,0xb3,0x8b), rgb_t(0xfc,0xbd,0x94),
+	// hue 4
+	rgb_t(0x88,0x00,0x00), rgb_t(0x91,0x0e,0x0e), rgb_t(0x9b,0x1e,0x1e), rgb_t(0xa4,0x2b,0x2b),
+	rgb_t(0xad,0x38,0x38), rgb_t(0xb5,0x45,0x45), rgb_t(0xbd,0x52,0x51), rgb_t(0xc5,0x5e,0x5d),
+	rgb_t(0xcd,0x69,0x6a), rgb_t(0xd5,0x74,0x75), rgb_t(0xdb,0x7f,0x7f), rgb_t(0xe2,0x8b,0x8a),
+	rgb_t(0xe7,0x96,0x96), rgb_t(0xed,0xa1,0xa1), rgb_t(0xf5,0xab,0xab), rgb_t(0xfc,0xb4,0xb5),
+	// hue 5
+	rgb_t(0x78,0x00,0x5c), rgb_t(0x81,0x0e,0x67), rgb_t(0x8b,0x1e,0x73), rgb_t(0x94,0x2a,0x7c),
+	rgb_t(0x9e,0x38,0x85), rgb_t(0xa6,0x45,0x8f), rgb_t(0xac,0x52,0x98), rgb_t(0xb4,0x5e,0xa2),
+	rgb_t(0xbb,0x69,0xab), rgb_t(0xc3,0x73,0xb4), rgb_t(0xcb,0x7d,0xbb), rgb_t(0xd2,0x88,0xc2),
+	rgb_t(0xd7,0x93,0xca), rgb_t(0xdd,0x9d,0xd1), rgb_t(0xe4,0xa7,0xd9), rgb_t(0xeb,0xb0,0xe0),
+	// hue 6
+	rgb_t(0x47,0x00,0x78), rgb_t(0x52,0x0e,0x84), rgb_t(0x5e,0x1e,0x90), rgb_t(0x6a,0x2b,0x99),
+	rgb_t(0x76,0x38,0xa1), rgb_t(0x7f,0x45,0xaa), rgb_t(0x87,0x51,0xb5), rgb_t(0x91,0x5d,0xbe),
+	rgb_t(0x9b,0x69,0xc6), rgb_t(0xa5,0x74,0xce), rgb_t(0xae,0x7d,0xd6), rgb_t(0xb6,0x86,0xde),
+	rgb_t(0xbd,0x92,0xe5), rgb_t(0xc4,0x9d,0xec), rgb_t(0xcc,0xa6,0xf4), rgb_t(0xd4,0xaf,0xfc),
+	// hue 7
+	rgb_t(0x14,0x00,0x85), rgb_t(0x20,0x0e,0x8d), rgb_t(0x2d,0x1e,0x96), rgb_t(0x3a,0x2b,0x9f),
+	rgb_t(0x49,0x38,0xa9), rgb_t(0x56,0x45,0xb3), rgb_t(0x63,0x52,0xbc), rgb_t(0x6e,0x5e,0xc5),
+	rgb_t(0x77,0x6a,0xcc), rgb_t(0x81,0x75,0xd4), rgb_t(0x8d,0x80,0xdb), rgb_t(0x97,0x8b,0xe2),
+	rgb_t(0xa0,0x96,0xe8), rgb_t(0xa9,0xa1,0xee), rgb_t(0xb3,0xab,0xf6), rgb_t(0xbc,0xb4,0xfd),
+	// hue 8
+	rgb_t(0x01,0x00,0x88), rgb_t(0x0c,0x0e,0x92), rgb_t(0x1a,0x1e,0x9c), rgb_t(0x27,0x2c,0xa4),
+	rgb_t(0x34,0x3b,0xad), rgb_t(0x40,0x49,0xb5), rgb_t(0x4b,0x56,0xbd), rgb_t(0x56,0x62,0xc4),
+	rgb_t(0x62,0x6d,0xcc), rgb_t(0x6d,0x79,0xd3), rgb_t(0x75,0x84,0xdb), rgb_t(0x7f,0x8f,0xe2),
+	rgb_t(0x88,0x9a,0xe7), rgb_t(0x91,0xa5,0xec), rgb_t(0x9b,0xaf,0xf4), rgb_t(0xa4,0xb9,0xfc),
+	// hue 9
+	rgb_t(0x00,0x18,0x7c), rgb_t(0x0c,0x26,0x86), rgb_t(0x1b,0x36,0x90), rgb_t(0x27,0x43,0x9a),
+	rgb_t(0x34,0x50,0xa5), rgb_t(0x40,0x5d,0xae), rgb_t(0x4b,0x6a,0xb7), rgb_t(0x56,0x76,0xbf),
+	rgb_t(0x61,0x81,0xc7), rgb_t(0x6b,0x8c,0xce), rgb_t(0x75,0x95,0xd6), rgb_t(0x7f,0x9f,0xde),
+	rgb_t(0x88,0xab,0xe6), rgb_t(0x91,0xb6,0xed), rgb_t(0x9b,0xbf,0xf5), rgb_t(0xa4,0xc8,0xfc),
+	// hue A
+	rgb_t(0x00,0x2c,0x5b), rgb_t(0x0b,0x3b,0x69), rgb_t(0x1a,0x4b,0x76), rgb_t(0x26,0x57,0x82),
+	rgb_t(0x34,0x64,0x8d), rgb_t(0x40,0x71,0x99), rgb_t(0x4b,0x7e,0xa6), rgb_t(0x56,0x8a,0xb2),
+	rgb_t(0x61,0x95,0xbb), rgb_t(0x6c,0xa1,0xc5), rgb_t(0x75,0xad,0xcd), rgb_t(0x7f,0xb8,0xd6),
+	rgb_t(0x88,0xc3,0xe0), rgb_t(0x91,0xcd,0xe9), rgb_t(0x9b,0xd7,0xf3), rgb_t(0xa4,0xe0,0xfc),
+	// hue B
+	rgb_t(0x01,0x40,0x2d), rgb_t(0x0c,0x4d,0x39), rgb_t(0x1b,0x5a,0x47), rgb_t(0x27,0x69,0x53),
+	rgb_t(0x34,0x78,0x5f), rgb_t(0x40,0x87,0x6d), rgb_t(0x4b,0x96,0x7a), rgb_t(0x56,0xa2,0x85),
+	rgb_t(0x62,0xae,0x8f), rgb_t(0x6d,0xba,0x9a), rgb_t(0x76,0xc7,0xa4), rgb_t(0x7f,0xd3,0xaf),
+	rgb_t(0x88,0xdc,0xb8), rgb_t(0x91,0xe6,0xc1), rgb_t(0x9b,0xf1,0xcb), rgb_t(0xa4,0xfc,0xd4),
+	// hue C
+	rgb_t(0x00,0x3c,0x00), rgb_t(0x0c,0x4b,0x0c), rgb_t(0x1d,0x5a,0x1d), rgb_t(0x2c,0x69,0x2c),
+	rgb_t(0x3b,0x78,0x3b), rgb_t(0x49,0x87,0x49), rgb_t(0x56,0x96,0x57), rgb_t(0x62,0xa3,0x63),
+	rgb_t(0x6d,0xaf,0x6e), rgb_t(0x78,0xba,0x79), rgb_t(0x84,0xc7,0x83), rgb_t(0x90,0xd3,0x8e),
+	rgb_t(0x9a,0xdd,0x9a), rgb_t(0xa5,0xe7,0xa6), rgb_t(0xaf,0xf1,0xae), rgb_t(0xb9,0xfc,0xb7),
+	// hue D
+	rgb_t(0x15,0x38,0x00), rgb_t(0x22,0x49,0x0b), rgb_t(0x31,0x5a,0x1a), rgb_t(0x3f,0x69,0x26),
+	rgb_t(0x4d,0x78,0x33), rgb_t(0x5a,0x85,0x3f), rgb_t(0x67,0x92,0x4b), rgb_t(0x73,0xa0,0x56),
+	rgb_t(0x7e,0xad,0x60), rgb_t(0x89,0xba,0x6a), rgb_t(0x95,0xc4,0x74), rgb_t(0xa0,0xcf,0x7f),
+	rgb_t(0xab,0xda,0x88), rgb_t(0xb5,0xe6,0x91), rgb_t(0xbe,0xf1,0x9b), rgb_t(0xc7,0xfc,0xa4),
+	// hue E
+	rgb_t(0x2c,0x2f,0x00), rgb_t(0x3b,0x3e,0x0b), rgb_t(0x4a,0x4e,0x1a), rgb_t(0x57,0x5d,0x25),
+	rgb_t(0x64,0x6c,0x31), rgb_t(0x71,0x79,0x3b), rgb_t(0x7e,0x86,0x46), rgb_t(0x8a,0x93,0x51),
+	rgb_t(0x96,0xa1,0x5d), rgb_t(0xa2,0xad,0x68), rgb_t(0xac,0xb8,0x71), rgb_t(0xb7,0xc3,0x7a),
+	rgb_t(0xc2,0xcc,0x81), rgb_t(0xcd,0xd6,0x88), rgb_t(0xd7,0xe0,0x92), rgb_t(0xe0,0xeb,0x9c),
+	// hue F
+	rgb_t(0x44,0x28,0x00), rgb_t(0x53,0x36,0x09), rgb_t(0x62,0x46,0x16), rgb_t(0x71,0x54,0x21),
+	rgb_t(0x81,0x64,0x2c), rgb_t(0x8e,0x71,0x36), rgb_t(0x9b,0x7e,0x3f), rgb_t(0xa7,0x8a,0x48),
+	rgb_t(0xb2,0x96,0x51), rgb_t(0xbe,0xa1,0x5a), rgb_t(0xc8,0xac,0x64), rgb_t(0xd3,0xb7,0x6d),
+	rgb_t(0xde,0xc2,0x75), rgb_t(0xe9,0xcc,0x7c), rgb_t(0xf3,0xd6,0x84), rgb_t(0xfc,0xe0,0x8c),
+};
+
+/* SC0 palettes: original palette in pens 0-255, Maria+ palette in pens 256-511 */
+PALETTE_INIT_MEMBER(a7800_state, a7800sc0)
+{
+	palette.set_pen_colors(0, a7800_palette, 256);
+	palette.set_pen_colors(256, a7800plus_palette, 256);
+}
+
+PALETTE_INIT_MEMBER(a7800_state, a7800psc0)
+{
+	palette.set_pen_colors(0, a7800p_palette, 256);
+	palette.set_pen_colors(256, a7800plus_palette, 256);
+}
+
+/***************************************************************************
     MACHINE DRIVERS
 ***************************************************************************/
 
@@ -1470,6 +1687,11 @@ void a7800_state::machine_start()
 	membank("zpmirror")->set_base(ram + 0x0040);
 	membank("spmirror")->set_base(ram + 0x0140);
 
+	m_cpu_mult = 1;
+	m_cpu_clock = m_maincpu->unscaled_clock();
+	m_riot_clock = m_riot->unscaled_clock();
+	m_cart_04xx = false;
+
 	// install additional handlers, if needed
 	if (m_cart->exists())
 	{
@@ -1478,13 +1700,8 @@ void a7800_state::machine_start()
 			case A78_HSC:
 				// ROM+NVRAM accesses for HiScore
 				m_maincpu->space(AS_PROGRAM).install_readwrite_handler(0x1000, 0x17ff, read8_delegate(FUNC(a78_cart_slot_device::read_10xx),(a78_cart_slot_device*)m_cart), write8_delegate(FUNC(a78_cart_slot_device::write_10xx),(a78_cart_slot_device*)m_cart));
-				m_maincpu->space(AS_PROGRAM).install_readwrite_handler(0x3000, 0x3fff, read8_delegate(FUNC(a78_cart_slot_device::read_30xx),(a78_cart_slot_device*)m_cart), write8_delegate(FUNC(a78_cart_slot_device::write_30xx),(a78_cart_slot_device*)m_cart));
-				break;
-			case A78_BANKSET_52K:
-				m_maincpu->space(AS_PROGRAM).install_read_handler(0x3000, 0x3fff, read8_delegate(FUNC(a78_cart_slot_device::read_30xx),(a78_cart_slot_device*)m_cart));
 				break;
 			case A78_BANKSET_52K_POK4000:
-				m_maincpu->space(AS_PROGRAM).install_read_handler(0x3000, 0x3fff, read8_delegate(FUNC(a78_cart_slot_device::read_30xx),(a78_cart_slot_device*)m_cart));
 			case A78_BANKSET_POK4000:
 				m_maincpu->space(AS_PROGRAM).install_write_handler(0x4000, 0x7fff, write8_delegate(FUNC(a78_cart_slot_device::write_40xx),(a78_cart_slot_device*)m_cart));
 				break;
@@ -1497,6 +1714,7 @@ void a7800_state::machine_start()
 			case A78_VERSA_POK450:
 				// POKEY and RAM regs at 0x800-0xFFF
 				m_maincpu->space(AS_PROGRAM).install_readwrite_handler(0x0400, 0x04FF, read8_delegate(FUNC(a78_cart_slot_device::read_04xx),(a78_cart_slot_device*)m_cart), write8_delegate(FUNC(a78_cart_slot_device::write_04xx),(a78_cart_slot_device*)m_cart));
+				m_cart_04xx = true;
 				break;
 			case A78_TYPE0_POK800:
 			case A78_TYPE1_POK800:
@@ -1513,11 +1731,42 @@ void a7800_state::machine_start()
 			case A78_XM_BOARD:
 				// POKEY and RAM and YM regs at 0x400-0x47f
 				m_maincpu->space(AS_PROGRAM).install_readwrite_handler(0x0400, 0x047f, read8_delegate(FUNC(a78_cart_slot_device::read_04xx),(a78_cart_slot_device*)m_cart), write8_delegate(FUNC(a78_cart_slot_device::write_04xx),(a78_cart_slot_device*)m_cart));
+				m_cart_04xx = true;
 				// ROM+NVRAM accesses for HiScore
 				m_maincpu->space(AS_PROGRAM).install_readwrite_handler(0x1000, 0x17ff, read8_delegate(FUNC(a78_cart_slot_device::read_10xx),(a78_cart_slot_device*)m_cart), write8_delegate(FUNC(a78_cart_slot_device::write_10xx),(a78_cart_slot_device*)m_cart));
-				m_maincpu->space(AS_PROGRAM).install_readwrite_handler(0x3000, 0x3fff, read8_delegate(FUNC(a78_cart_slot_device::read_30xx),(a78_cart_slot_device*)m_cart), write8_delegate(FUNC(a78_cart_slot_device::write_30xx),(a78_cart_slot_device*)m_cart));
 				break;
 		}
+		install_cart_30xx();
+	}
+
+	if (m_maria->sc0())
+	{
+		// SC0: 4KB additional RAM, embedded POKEYs and PLUS register handling
+		m_plus_ram = std::make_unique<uint8_t[]>(0x1000);
+		memset(m_plus_ram.get(), 0, 0x1000);
+		save_pointer(NAME(m_plus_ram.get()), 0x1000);
+		m_maincpu->space(AS_PROGRAM).install_readwrite_handler(0x0440, 0x045f, read8_delegate(FUNC(a7800_state::sc0_pokey_r), this), write8_delegate(FUNC(a7800_state::sc0_pokey_w), this));
+		m_maria->set_plus_callback([this] (uint8_t data) { sc0_plus_changed(data); });
+		machine().save().register_postload(save_prepost_delegate(FUNC(a7800_state::sc0_postload), this));
+	}
+}
+
+// cart handlers in the 0x3000-0x3fff range (also restored when SC0 leaves Maria+ mode)
+void a7800_state::install_cart_30xx()
+{
+	if (!m_cart->exists())
+		return;
+
+	switch (m_cart->get_cart_type())
+	{
+		case A78_HSC:
+		case A78_XM_BOARD:
+			m_maincpu->space(AS_PROGRAM).install_readwrite_handler(0x3000, 0x3fff, read8_delegate(FUNC(a78_cart_slot_device::read_30xx),(a78_cart_slot_device*)m_cart), write8_delegate(FUNC(a78_cart_slot_device::write_30xx),(a78_cart_slot_device*)m_cart));
+			break;
+		case A78_BANKSET_52K:
+		case A78_BANKSET_52K_POK4000:
+			m_maincpu->space(AS_PROGRAM).install_read_handler(0x3000, 0x3fff, read8_delegate(FUNC(a78_cart_slot_device::read_30xx),(a78_cart_slot_device*)m_cart));
+			break;
 	}
 }
 
@@ -1691,6 +1940,41 @@ MACHINE_CONFIG_END
 static MACHINE_CONFIG_DERIVED( a7800_pal_dev, a7800_pal )
 MACHINE_CONFIG_END
 
+// SC0: 7800 on a chip with Maria+ graphics, 8KB RAM and two embedded POKEYs
+static MACHINE_CONFIG_DERIVED( a7800sc0_ntsc, a7800_ntsc )
+	MCFG_CPU_MODIFY("maincpu")
+	MCFG_CPU_PROGRAM_MAP(a7800sc0_mem)
+
+	MCFG_PALETTE_MODIFY("palette")
+	MCFG_PALETTE_ENTRIES(512)
+	MCFG_PALETTE_INIT_OWNER(a7800_state, a7800sc0)
+
+	MCFG_DEVICE_MODIFY("maria")
+	MCFG_MARIA_SC0()
+
+	MCFG_SOUND_ADD("pokey1", POKEY, CLK_NTSC)
+	MCFG_SOUND_ROUTE(ALL_OUTPUTS, "mono", 1.00)
+	MCFG_SOUND_ADD("pokey2", POKEY, CLK_NTSC)
+	MCFG_SOUND_ROUTE(ALL_OUTPUTS, "mono", 1.00)
+MACHINE_CONFIG_END
+
+static MACHINE_CONFIG_DERIVED( a7800sc0_pal, a7800_pal )
+	MCFG_CPU_MODIFY("maincpu")
+	MCFG_CPU_PROGRAM_MAP(a7800sc0_mem)
+
+	MCFG_PALETTE_MODIFY("palette")
+	MCFG_PALETTE_ENTRIES(512)
+	MCFG_PALETTE_INIT_OWNER(a7800_state, a7800psc0)
+
+	MCFG_DEVICE_MODIFY("maria")
+	MCFG_MARIA_SC0()
+
+	MCFG_SOUND_ADD("pokey1", POKEY, CLK_PAL)
+	MCFG_SOUND_ROUTE(ALL_OUTPUTS, "mono", 1.00)
+	MCFG_SOUND_ADD("pokey2", POKEY, CLK_PAL)
+	MCFG_SOUND_ROUTE(ALL_OUTPUTS, "mono", 1.00)
+MACHINE_CONFIG_END
+
 /***************************************************************************
     ROM DEFINITIONS
 ***************************************************************************/
@@ -1727,6 +2011,14 @@ ROM_START( a7800dev )
 	ROMX_LOAD("c300558-001a.u7", 0x0000, 0x4000, CRC(a0e10edf) SHA1(14584b1eafe9721804782d4b1ac3a4a7313e455f), ROM_BIOS(2) | ROM_OPTIONAL)
 ROM_END
 
+ROM_START( a7800sc0 )
+	ROM_REGION(0x4000, "maincpu", ROMREGION_ERASEFF)
+	ROM_SYSTEM_BIOS( 0, "a7800", "Atari 7800" )
+	ROMX_LOAD("7800.u7", 0x3000, 0x1000, CRC(5d13730c) SHA1(d9d134bb6b36907c615a594cc7688f7bfcef5b43), ROM_BIOS(1) | ROM_OPTIONAL)
+	ROM_SYSTEM_BIOS( 1, "a7800pr", "Atari 7800 (prototype with Asteroids)" )
+	ROMX_LOAD("c300558-001a.u7", 0x0000, 0x4000, CRC(a0e10edf) SHA1(14584b1eafe9721804782d4b1ac3a4a7313e455f), ROM_BIOS(2) | ROM_OPTIONAL)
+ROM_END
+
 ROM_START( a7800p )
 	ROM_REGION(0x4000, "maincpu", ROMREGION_ERASEFF)
 	ROM_LOAD_OPTIONAL("7800pal.rom", 0x0000, 0x4000, CRC(d5b61170) SHA1(5a140136a16d1d83e4ff32a19409ca376a8df874))
@@ -1743,6 +2035,11 @@ ROM_START( a7800pa2 )
 ROM_END
 
 ROM_START( a7800pdev )
+	ROM_REGION(0x4000, "maincpu", ROMREGION_ERASEFF)
+	ROM_LOAD_OPTIONAL("7800pal.rom", 0x0000, 0x4000, CRC(d5b61170) SHA1(5a140136a16d1d83e4ff32a19409ca376a8df874))
+ROM_END
+
+ROM_START( a7800psc0 )
 	ROM_REGION(0x4000, "maincpu", ROMREGION_ERASEFF)
 	ROM_LOAD_OPTIONAL("7800pal.rom", 0x0000, 0x4000, CRC(d5b61170) SHA1(5a140136a16d1d83e4ff32a19409ca376a8df874))
 ROM_END
@@ -1842,3 +2139,5 @@ CONS( 1986, a7800p,   a7800,    0,      a7800_pal,	a7800, a7800_state,  a7800_pa
 CONS( 1986, a7800pa1, a7800,    0,      a7800a1_pal,	a7800, a7800_state,  a7800a1_pal,	"Atari",  "Atari 7800 (PAL) Warm", MACHINE_SUPPORTS_SAVE )
 CONS( 1986, a7800pa2, a7800,    0,      a7800a2_pal,	a7800, a7800_state,  a7800a2_pal,	"Atari",  "Atari 7800 (PAL) Hot", MACHINE_SUPPORTS_SAVE )
 CONS( 1986, a7800pdev, a7800,    0,      a7800_pal_dev,  a7800, a7800_state, a7800_pal_dev,	"Atari",  "Atari 7800 (PAL) Developer Mode", MACHINE_SUPPORTS_SAVE )
+CONS( 2025, a7800sc0,  a7800,    0,      a7800sc0_ntsc,  a7800, a7800_state, a7800_ntsc,	"SandCastle",  "Atari 7800+ (SC0 chip, Maria+, NTSC)", MACHINE_SUPPORTS_SAVE )
+CONS( 2025, a7800psc0, a7800,    0,      a7800sc0_pal,   a7800, a7800_state, a7800_pal,	"SandCastle",  "Atari 7800+ (SC0 chip, Maria+, PAL)", MACHINE_SUPPORTS_SAVE )
