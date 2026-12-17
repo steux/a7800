@@ -59,7 +59,7 @@ from Figure 3 of the SC0 datasheet (rev A1).
 - The muting of the cartridge sound input when POKEY1 is active, and the i2c startup
   configuration (BIOS bypass, HDMI, overlay...).
 
-## Demo
+## Demos
 
 [`demo/`](demo) holds a cc7800 program that shows 4 planes scrolling at different speeds
 (parallax), the 97 colors chart and 160 8x16 sprites, with music on both POKEYs.
@@ -71,4 +71,18 @@ The fire button toggles the enhanced palette.
 python3 gen_gfx.py maria_plus_gfx.c          # optional, regenerates the graphics
 cc7800 -I<cc7800>/headers maria_plus_showcase.c -o maria_plus_showcase.a78
 a7800 a7800sc0 -cart maria_plus_showcase.a78
+```
+
+[`demo_vscroll/`](demo_vscroll) is based on the Maria+ shmup example of cc7800 and reuses its
+graphics. It shows 3 planes scrolling vertically at different speeds (stars, far terrain and
+near terrain) under a sprites plane (the spaceship, moved with the joystick, and 8 skulls).
+Each scrolling plane cuts its bottom zone with a DMA kill object: the object sits in a holey
+DMA hole for the first lines of the zone, so they are drawn, and kills the DMA of the plane
+for the next lines. The fire button toggles the enhanced palette.
+
+![Maria+ vertical scrolling](demo_vscroll/screenshot.png)
+
+```
+cc7800 -I<cc7800>/headers maria_plus_vscroll.c -o maria_plus_vscroll.a78
+a7800 a7800sc0 -cart maria_plus_vscroll.a78
 ```
