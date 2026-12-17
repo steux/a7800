@@ -265,6 +265,8 @@ a7800p							// Atari 7800 PAL Cool
 a7800pa1						// Atari 7800 PAL Warm
 a7800pa2						// Atari 7800 PAL Hot
 a7800pdev						// Atari 7800 PAL Developer Mode
+a7800sc0						// Atari 7800+ SC0 chip (Maria+) NTSC
+a7800psc0						// Atari 7800+ SC0 chip (Maria+) PAL
 
 @source:aa310.cpp
 aa305                           // 1987 Acorn Archimedes 305
