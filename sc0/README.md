@@ -74,12 +74,13 @@ a7800 a7800sc0 -cart maria_plus_showcase.a78
 ```
 
 [`demo_vscroll/`](demo_vscroll) is based on the Maria+ shmup example of cc7800 and reuses its
-graphics. It shows 3 planes scrolling vertically at different speeds: stars with a big earth
-going down, far terrain and near terrain. The 4th plane holds the sprites (the spaceship,
-moved with the joystick, whose fire shoots the 8 skulls) and the 1UP / score HUD.
-Each scrolling plane cuts its bottom zone with a DMA kill object: the object sits in a holey
-DMA hole for the first lines of the zone, so they are drawn, and kills the DMA of the plane
-for the next lines.
+graphics. It shows 3 planes scrolling vertically at different speeds: stars with a big rotating
+earth going down, far terrain and near terrain. The 4th plane holds the sprites (the spaceship,
+moved with the joystick, whose fire blows up the 8 skulls in big explosions) and the 1UP / score
+HUD. The terrain planes cut their bottom zone with a DMA kill object: the object sits in a holey
+DMA hole for the first lines of the zone, so they are drawn, and kills the DMA of the plane for
+the next lines. The earth is made of 7 bands of 16 lines, each one a strip of the planet scrolled
+horizontally at its own speed under a mask that cuts the disc and draws its night side.
 
 ![Maria+ vertical scrolling](demo_vscroll/screenshot.png)
 
